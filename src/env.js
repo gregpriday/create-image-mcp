@@ -3,7 +3,8 @@
  *
  * Precedence: real environment variables → <cwd>/.env → ~/.env.
  * Only ENV_FILE_KEYS are taken from .env files, so a project's .env can't set
- * things like OPENAI_BASE_URL and redirect the API key to another host.
+ * things like OPENAI_BASE_URL or GOOGLE_GEMINI_BASE_URL and redirect an API key
+ * to another host.
  * dotenv's parse() is used instead of config() because it never writes to
  * stdout, which is reserved for MCP messages.
  */
@@ -13,7 +14,14 @@ import { join } from "path";
 import { homedir } from "os";
 import { parse } from "dotenv";
 
-export const ENV_FILE_KEYS = ["OPENAI_API_KEY", "OPENAI_IMAGE_MODEL"];
+export const ENV_FILE_KEYS = [
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "CREATE_IMAGE_MODEL",
+  "OPENAI_IMAGE_MODEL",
+];
 
 export function envFilePaths(cwd = process.cwd(), home = homedir()) {
   return [join(cwd, ".env"), join(home, ".env")];
@@ -56,4 +64,15 @@ export function loadEnvFiles() {
       process.env[key] = value;
     }
   }
+}
+
+/**
+ * A key value worth using: trimmed, non-empty, and not a template placeholder
+ * such as "your_api_key_here". Shared by the server and check-env so both agree.
+ * @returns {string|null}
+ */
+export function usableKey(value) {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!trimmed || /^your[_-]/i.test(trimmed)) return null;
+  return trimmed;
 }

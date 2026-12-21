@@ -12,10 +12,26 @@ import { fileURLToPath } from "url";
 import { dirname, join, extname, basename, resolve } from "path";
 import { homedir } from "os";
 import { getStyle, getStyleNames, listStyles } from "./styles.js";
-import { loadEnvFiles } from "./env.js";
+import { loadEnvFiles, usableKey } from "./env.js";
+import {
+  GEMINI_MODELS,
+  GEMINI_API_KEY_VARS,
+  GEMINI_ASPECT_RATIOS,
+  GEMINI_MAX_INPUT_IMAGES,
+  GEMINI_THINKING_LEVELS,
+  isGeminiModel,
+  findGeminiApiKey,
+  createGeminiClient,
+  resolveGeminiSize,
+  buildGeminiRequest,
+  parseGeminiResponse,
+  geminiErrorMessage,
+  geminiRetryDelayMs,
+  isGeminiInvalidKeyError,
+} from "./gemini.js";
 
-// Take OPENAI_API_KEY / OPENAI_IMAGE_MODEL from <cwd>/.env or ~/.env when not
-// already set (see src/env.js for why nothing else is loaded)
+// Take API keys and the default model from <cwd>/.env or ~/.env when not
+// already set (see src/env.js for the allowed keys and why nothing else is loaded)
 loadEnvFiles();
 
 // Get package version
@@ -49,20 +65,30 @@ const stderrLogger = {
   debug: (...args) => console.error(...args),
 };
 
-// Initialize OpenAI client (only required when running as server)
-const apiKey = process.env.OPENAI_API_KEY;
-if (!apiKey && isMainModule) {
-  throw new Error("OPENAI_API_KEY environment variable is required");
+// API clients. Either provider's key is enough to start; a call to a model
+// whose provider has no key returns an [AUTH_ERROR] explaining what to set.
+const openaiApiKey = usableKey(process.env.OPENAI_API_KEY);
+const geminiApiKey = findGeminiApiKey();
+if (!openaiApiKey && !geminiApiKey && isMainModule) {
+  throw new Error(`An API key is required: set OPENAI_API_KEY for GPT Image, or ${GEMINI_API_KEY_VARS.join(" / ")} for Nano Banana`);
 }
 
-const openai = apiKey
-  ? new OpenAI({ apiKey, maxRetries: 0, timeout: REQUEST_TIMEOUT_MS, logger: stderrLogger })
+const openai = openaiApiKey
+  ? new OpenAI({ apiKey: openaiApiKey, maxRetries: 0, timeout: REQUEST_TIMEOUT_MS, logger: stderrLogger })
+  : null;
+const gemini = geminiApiKey
+  ? createGeminiClient(geminiApiKey.value, { timeoutMs: REQUEST_TIMEOUT_MS })
   : null;
 
-// Image generation models: sunburst is the precision model, flare the faster one.
-// OPENAI_IMAGE_MODEL changes the default (e.g. to pin a dated snapshot).
-const KNOWN_MODELS = ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"];
-const IMAGE_MODEL = process.env.OPENAI_IMAGE_MODEL || KNOWN_MODELS[0];
+// Image models. OpenAI: sunburst is the precision model, flare the faster one.
+// Google: Nano Banana 3. CREATE_IMAGE_MODEL (or the older OPENAI_IMAGE_MODEL)
+// changes the default; any gpt-image-* or gemini-* id works (e.g. a dated snapshot).
+// Without either, the default is sunburst, or Nano Banana 3 when only a Gemini key is set.
+const OPENAI_MODELS = ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"];
+const KNOWN_MODELS = [...OPENAI_MODELS, ...GEMINI_MODELS];
+const IMAGE_MODEL = process.env.CREATE_IMAGE_MODEL?.trim()
+  || process.env.OPENAI_IMAGE_MODEL?.trim()
+  || (!openaiApiKey && geminiApiKey ? GEMINI_MODELS[0] : OPENAI_MODELS[0]);
 const VALID_MODELS = [...new Set([IMAGE_MODEL, ...KNOWN_MODELS])];
 
 // Max input image size (20MB) and count accepted by the edit endpoint
@@ -126,7 +152,8 @@ function retryAfterMs(error) {
   const header = typeof error?.headers?.get === "function"
     ? error.headers.get("retry-after")
     : error?.headers?.["retry-after"];
-  if (!header) return 0;
+  // Gemini errors have no headers but may carry RetryInfo in the body
+  if (!header) return error?.name === "ApiError" ? Math.min(geminiRetryDelayMs(error), MAX_RETRY_AFTER_MS) : 0;
   const seconds = Number(header);
   const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
   return Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : 0;
@@ -203,28 +230,83 @@ function detectImageType(buffer) {
 }
 
 /**
+ * Read pixel dimensions from PNG, JPEG, or WebP bytes.
+ * @param {Buffer} buffer - Image bytes
+ * @returns {{ width: number, height: number } | null} Dimensions, or null if unknown
+ */
+function imageDimensions(buffer) {
+  const valid = (width, height) => (width > 0 && height > 0 ? { width, height } : null);
+  const type = detectImageType(buffer);
+  if (type === "image/png") {
+    // IHDR must be the first chunk, 13 bytes long
+    if (buffer.length < 24 || buffer.readUInt32BE(8) !== 13 || buffer.toString("ascii", 12, 16) !== "IHDR") return null;
+    return valid(buffer.readUInt32BE(16), buffer.readUInt32BE(20));
+  }
+  if (type === "image/jpeg") {
+    // Walk the segments to the first start-of-frame marker (SOF0-SOF15, minus DHT/JPG/DAC)
+    let offset = 2;
+    while (offset + 4 <= buffer.length) {
+      if (buffer[offset] !== 0xff) return null;
+      const marker = buffer[offset + 1];
+      if (marker === 0xff) { offset++; continue; }
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { offset += 2; continue; }
+      // Start of scan or end of image without a frame header: no dimensions
+      if (marker === 0xda || marker === 0xd9) return null;
+      const length = buffer.readUInt16BE(offset + 2);
+      if (length < 2 || offset + 2 + length > buffer.length) return null;
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        if (length < 8) return null;
+        return valid(buffer.readUInt16BE(offset + 7), buffer.readUInt16BE(offset + 5));
+      }
+      offset += 2 + length;
+    }
+    return null;
+  }
+  if (type === "image/webp" && buffer.length >= 30) {
+    const chunk = buffer.toString("ascii", 12, 16);
+    if (chunk === "VP8X") {
+      return valid(1 + buffer.readUIntLE(24, 3), 1 + buffer.readUIntLE(27, 3));
+    }
+    if (chunk === "VP8L" && buffer[20] === 0x2f) {
+      const bits = buffer.readUInt32LE(21);
+      return valid(1 + (bits & 0x3fff), 1 + ((bits >> 14) & 0x3fff));
+    }
+    if (chunk === "VP8 " && buffer[23] === 0x9d && buffer[24] === 0x01 && buffer[25] === 0x2a) {
+      return valid(buffer.readUInt16LE(26) & 0x3fff, buffer.readUInt16LE(28) & 0x3fff);
+    }
+  }
+  return null;
+}
+
+/**
+ * A problem with a caller-supplied input file. Reported as [FILE_ERROR] by type,
+ * so a path containing words like "api key" can't be misread as another category.
+ */
+class InputFileError extends Error {}
+
+/**
  * Read an image file and return its buffer and mime type
  * @param {string} filePath - Path to the image file
  * @returns {{ data: Buffer, mimeType: string }} Buffer and mime type
  */
 function readImageFile(filePath) {
   if (!existsSync(filePath)) {
-    throw new Error(`Input image file not found: ${filePath}`);
+    throw new InputFileError(`Input image file not found: ${filePath}`);
   }
 
   const stats = statSync(filePath);
   if (!stats.isFile()) {
-    throw new Error(`Input image is not a regular file: ${filePath}`);
+    throw new InputFileError(`Input image is not a regular file: ${filePath}`);
   }
   if (stats.size > MAX_IMAGE_SIZE) {
-    throw new Error(`Input image exceeds 20MB limit: ${filePath} (${(stats.size / 1024 / 1024).toFixed(1)}MB)`);
+    throw new InputFileError(`Input image exceeds 20MB limit: ${filePath} (${(stats.size / 1024 / 1024).toFixed(1)}MB)`);
   }
 
   const data = readFileSync(filePath);
   const mimeType = detectImageType(data);
   if (!mimeType || !SUPPORTED_IMAGE_TYPES.includes(mimeType)) {
     const detected = mimeType ? ` (detected ${mimeType})` : "";
-    throw new Error(`Unsupported image type for ${filePath}${detected}. Supported: ${SUPPORTED_IMAGE_TYPES.join(", ")}`);
+    throw new InputFileError(`Unsupported image type for ${filePath}${detected}. Supported: ${SUPPORTED_IMAGE_TYPES.join(", ")}`);
   }
 
   return {
@@ -269,18 +351,20 @@ const MIME_TYPE_EXTENSIONS = {
 
 // Tool description doubles as a settings guide for the calling agent. Speed and
 // cost notes come from measured runs (1024x1024: high quality used ~9x the output
-// tokens of low; flare finished high quality in ~60% of sunburst's time).
+// tokens of low; flare finished high quality in ~60% of sunburst's time; Nano
+// Banana 3 at 1K took 8-11s and returned JPEG unless the background was transparent).
 const TOOL_DESCRIPTION = [
-  "Generate or edit images with OpenAI GPT Image 2.6 and save them to disk. Use when asked to 'create an image', 'generate a picture', 'draw', 'make an illustration', 'design a logo/icon/mockup', 'edit an image', 'transform a photo', or any visual content creation request. Pass input_images to edit, combine, or restyle existing images.",
+  "Generate or edit images with OpenAI GPT Image 2.6 or Google Nano Banana 3 (Gemini) and save them to disk. Use when asked to 'create an image', 'generate a picture', 'draw', 'make an illustration', 'design a logo/icon/mockup', 'edit an image', 'transform a photo', or any visual content creation request. Pass input_images to edit, combine, or restyle existing images.",
   "",
-  `The defaults (${IMAGE_MODEL}, auto quality, 1024x1024 PNG) work well for most requests. When the request calls for something else:`,
-  `- model: 'gpt-image-2.6-sunburst' is the precision model: best for final assets, legible text, logos, and fine detail. 'gpt-image-2.6-flare' is faster, especially at higher quality: use it for drafts, brainstorming, and batches of variations. Default: '${IMAGE_MODEL}'.`,
-  "- quality: 'low' for quick drafts and thumbnails (cheapest: about 1/9 the output tokens of high); 'medium' for everyday images; 'high' for final deliverables, small or dense text, and detailed scenes; 'auto' (default) lets the model decide.",
-  "- size: match the aspect ratio to the use: '1024x1024' square (icons, avatars, social posts), '1536x1024' landscape, '1024x1536' portrait (posters, phone screens), '2048x1152' 16:9 (banners, slides, hero images), '1152x2048' 9:16 (stories). Up to '3840x2160'/'2160x3840' for 4K. Bigger sizes cost more and take longer.",
-  "- background 'transparent' for logos, icons, and stickers (PNG or WebP only). Use a .jpg output_file with output_compression for smaller photographic files.",
-  "- A common flow: iterate with flare at low quality, then produce the final with sunburst at high quality.",
+  `The defaults (${IMAGE_MODEL}, auto quality, square 1024px) work well for most requests. When the request calls for something else:`,
+  `- model: 'gpt-image-2.6-sunburst' is the precision model: best for final assets, legible text, logos, and fine detail. 'gpt-image-2.6-flare' is faster: use it for drafts and batches of variations. 'gemini-nano-banana-3' (Google Nano Banana 3) is strong at photorealism, editing and combining reference photos (up to 14), keeping a character or product consistent across images, and very large output (size tiers up to 8K); it saves JPEG unless the background is transparent. Default: '${IMAGE_MODEL}'.`,
+  "- quality: 'low' for quick drafts (cheapest); 'medium' for everyday images; 'high' for final deliverables, small or dense text, and detailed scenes; 'auto' (default) lets the model decide. For Nano Banana, quality sets how long the model reasons (low=minimal, high=high), not the resolution.",
+  "- size (GPT Image): '1024x1024' square, '1536x1024' landscape, '1024x1536' portrait, '2048x1152' 16:9, '1152x2048' 9:16, up to '3840x2160'/'2160x3840' for 4K. Bigger sizes cost more and take longer.",
+  "- size (Nano Banana): a tier '1K' (default), '2K', '4K', or '8K' plus aspect_ratio (e.g. '16:9'), or an exact 'WIDTHxHEIGHT' totalling 0.26-4.2 megapixels (e.g. 512x512 to 2048x2048).",
+  "- background 'transparent' for logos, icons, and stickers. GPT Image: PNG or WebP only; use a .jpg output_file with output_compression for smaller photographic files.",
+  "- A common flow: iterate with flare at low quality, then produce the final with sunburst or Nano Banana at high quality.",
   "",
-  "Use absolute output_file paths; relative paths resolve against the server's working directory. The response lists each saved file with the model, size, and quality actually used.",
+  "Use absolute output_file paths; relative paths resolve against the server's working directory. The file extension is corrected to match the format actually saved. The response lists each saved file with the model, pixel size, and quality actually used.",
 ].join("\n");
 
 /**
@@ -304,7 +388,7 @@ function inputSchemaProperties() {
     },
     model: {
       type: "string",
-      description: `Image model. 'gpt-image-2.6-sunburst': precision model for final assets, legible text, and fine detail. 'gpt-image-2.6-flare': faster model for drafts, exploration, and variations; quality is close to sunburst for most scenes. Default: '${IMAGE_MODEL}'.`,
+      description: `Image model. 'gpt-image-2.6-sunburst' (OpenAI): precision model for final assets, legible text, and fine detail. 'gpt-image-2.6-flare' (OpenAI): faster model for drafts, exploration, and variations. 'gemini-nano-banana-3' (Google Nano Banana 3): photorealism, multi-image editing and compositing, consistent characters/products, size tiers up to 8K; saves JPEG (PNG when the background is transparent). Default: '${IMAGE_MODEL}'.`,
       enum: VALID_MODELS,
       default: IMAGE_MODEL,
     },
@@ -327,7 +411,7 @@ function inputSchemaProperties() {
           maxItems: MAX_INPUT_IMAGES,
         },
       ],
-      description: "File paths to input images for editing or style reference. Supports PNG, JPEG, and WebP formats. Up to 16 images, max 20MB each. When provided, the prompt should describe how to modify or use these images. Accepts a single path string, a JSON-encoded array string, or an array of strings.",
+      description: "File paths to input images for editing or style reference. Supports PNG, JPEG, and WebP formats. Up to 16 images for GPT Image or 14 for Nano Banana, max 20MB each (keep Nano Banana inputs under about 20MB in total). When provided, the prompt should describe how to modify or use these images. Accepts a single path string, a JSON-encoded array string, or an array of strings.",
       examples: [
         "./photo.jpg",
         ["./photo.jpg"],
@@ -336,7 +420,7 @@ function inputSchemaProperties() {
     },
     output_file: {
       type: "string",
-      description: "File path to save the generated image. Supports both absolute paths (/Users/name/image.png) and relative paths (./output/image.png). Absolute paths are recommended; '~/' expands to the home directory. The extension picks the output format (.png, .jpg/.jpeg, .webp) unless output_mime_type is set, in which case the extension is corrected to match. The saved absolute path is returned in the response.",
+      description: "File path to save the generated image. Supports both absolute paths (/Users/name/image.png) and relative paths (./output/image.png). Absolute paths are recommended; '~/' expands to the home directory. GPT Image: the extension picks the output format (.png, .jpg/.jpeg, .webp) unless output_mime_type is set, in which case the extension is corrected to match. Nano Banana picks its own format (JPEG, or PNG with a transparent background) and the extension is corrected to match; an existing input image is never overwritten by that correction. The saved absolute path is returned in the response.",
       examples: [
         "./generated-image.png",
         "output/my-image.png",
@@ -345,28 +429,33 @@ function inputSchemaProperties() {
     },
     size: {
       type: "string",
-      description: "Output size as WIDTHxHEIGHT. Pick the aspect ratio for the use: '1024x1024' square, '1536x1024' landscape (3:2), '1024x1536' portrait (2:3), '2048x1152' 16:9 banner/slide, '1152x2048' 9:16 story, '2048x2048' large square, '3840x2160'/'2160x3840' 4K. Custom sizes are fine if both edges are multiples of 16, the longest edge is at most 3840, the aspect ratio is at most 3:1, and the total is 655,360-8,294,400 pixels. 'auto' lets the model pick (dimensions are unpredictable, e.g. 1312x1199). Larger sizes cost more and take longer.",
-      pattern: "^(auto|[0-9]+x[0-9]+)$",
-      default: "1024x1024",
-      examples: SIZE_PRESETS,
+      description: "Output size. GPT Image: WIDTHxHEIGHT. Pick the aspect ratio for the use: '1024x1024' square, '1536x1024' landscape (3:2), '1024x1536' portrait (2:3), '2048x1152' 16:9 banner/slide, '1152x2048' 9:16 story, '2048x2048' large square, '3840x2160'/'2160x3840' 4K. Custom sizes are fine if both edges are multiples of 16, the longest edge is at most 3840, the aspect ratio is at most 3:1, and the total is 655,360-8,294,400 pixels. 'auto' lets the model pick (dimensions are unpredictable, e.g. 1312x1199). Default '1024x1024'. Nano Banana: '1K' (default), '2K', '4K', or '8K' combined with aspect_ratio, an exact WIDTHxHEIGHT totalling 262,144-4,194,304 pixels (e.g. 512x512 up to 2048x2048, or 3000x500; not combined with aspect_ratio), or 'auto' (the model picks the size, and the shape too unless aspect_ratio is set). Larger sizes cost more and take longer.",
+      pattern: "^(auto|[0-9]+x[0-9]+|[1248][Kk])$",
+      examples: [...SIZE_PRESETS, "2K", "4K"],
+    },
+    aspect_ratio: {
+      type: "string",
+      description: "Nano Banana only: aspect ratio for a size tier ('1K', '2K', '4K', '8K') or 'auto'. Omitted: square for new images; for edits the model follows the input images. Not used by GPT Image models (set size to WIDTHxHEIGHT instead).",
+      enum: GEMINI_ASPECT_RATIOS,
+      examples: ["16:9", "9:16", "4:3", "1:1"],
     },
     quality: {
       type: "string",
-      description: "Rendering quality; the biggest lever on cost and speed. 'low': fast drafts and thumbnails (about 1/9 the output tokens of high). 'medium': everyday images. 'high': final deliverables, small or dense text, intricate detail. 'auto' (default): the model decides.",
+      description: "Rendering quality; the biggest lever on cost and speed for GPT Image. 'low': fast drafts and thumbnails (about 1/9 the output tokens of high). 'medium': everyday images. 'high': final deliverables, small or dense text, intricate detail. 'auto' (default): the model decides. For Nano Banana this sets the thinking level (low=minimal, medium, high) rather than resolution.",
       enum: VALID_QUALITIES,
       default: "auto",
       examples: ["auto", "high", "medium", "low"],
     },
     background: {
       type: "string",
-      description: "Background style for the generated image. 'transparent' generates images with a transparent background (requires PNG or WebP output), 'opaque' forces a solid background, 'auto' lets the model decide.",
+      description: "Background style for the generated image. 'transparent' generates images with a transparent background (GPT Image: requires PNG or WebP output; Nano Banana: always saves PNG), 'opaque' forces a solid background, 'auto' lets the model decide.",
       enum: VALID_BACKGROUNDS,
       default: "auto",
       examples: ["auto", "transparent", "opaque"],
     },
     number_of_images: {
       type: "integer",
-      description: "Number of variations to generate in one call (1-4). Multiple images are saved with numbered filenames (e.g., output_1.png, output_2.png). Each variation is billed separately; consider flare or low quality when exploring.",
+      description: "Number of variations to generate in one call (1-4). Multiple images are saved with numbered filenames (e.g., output_1.png, output_2.png). Each variation is billed separately; consider flare or low quality when exploring. Nano Banana makes one request per image, run in parallel.",
       minimum: 1,
       maximum: 4,
       default: 1,
@@ -374,26 +463,25 @@ function inputSchemaProperties() {
     },
     output_mime_type: {
       type: "string",
-      description: "Output image format. 'image/png' supports transparency, 'image/jpeg' for smaller file sizes, 'image/webp' for modern web use. Defaults to the format implied by output_file's extension, or PNG.",
+      description: "GPT Image only: output image format. 'image/png' supports transparency, 'image/jpeg' for smaller file sizes, 'image/webp' for modern web use. Defaults to the format implied by output_file's extension, or PNG. Nano Banana chooses its own format (JPEG, or PNG with a transparent background).",
       enum: VALID_OUTPUT_MIME_TYPES,
       examples: ["image/png", "image/jpeg", "image/webp"],
     },
     output_compression: {
       type: "integer",
-      description: "Compression level (0-100) for JPEG or WebP output. Lower values give smaller files. Not valid for PNG.",
+      description: "GPT Image only: compression level (0-100) for JPEG or WebP output. Lower values give smaller files. Not valid for PNG.",
       minimum: 0,
       maximum: 100,
       examples: [80, 50],
     },
     moderation: {
       type: "string",
-      description: "Content moderation strictness. 'auto' is the standard filter; 'low' is less restrictive, useful when benign requests are being blocked.",
+      description: "GPT Image only: content moderation strictness. 'auto' (the API's default) is the standard filter; 'low' is less restrictive, useful when benign requests are being blocked.",
       enum: VALID_MODERATIONS,
-      default: "auto",
     },
     system_message_file: {
       type: "string",
-      description: "File path to a text file containing system-level instructions. The file contents are prepended to the prompt (truncated to 4000 chars). Use for persistent style guidelines, brand constraints, or negative constraints. Since the OpenAI images API does not support a native system role, the content is prepended to the prompt.",
+      description: "File path to a text file containing system-level instructions. The file contents are prepended to the prompt (truncated to 4000 chars). Use for persistent style guidelines, brand constraints, or negative constraints. The content is prepended to the prompt for every model.",
       examples: [
         "./system-prompt.txt",
         "/Users/john/brand-guidelines.txt",
@@ -401,7 +489,7 @@ function inputSchemaProperties() {
     },
     mask: {
       type: "string",
-      description: "File path to a PNG image with an alpha channel to use as a mask for targeted inpainting. Transparent areas of the mask indicate where the image should be edited. Requires input_images.",
+      description: "File path to a PNG mask for targeted inpainting of the first input image; requires input_images. The convention differs by model. GPT Image: a PNG with an alpha channel, where transparent areas are edited. Nano Banana: a black-and-white PNG the same size as the image, where white areas are edited and black areas are kept.",
       examples: [
         "./mask.png",
         "/Users/john/Documents/mask.png",
@@ -409,7 +497,7 @@ function inputSchemaProperties() {
     },
     input_fidelity: {
       type: "string",
-      description: "Controls how strictly the output image preserves the original input image details. 'high' preserves more details, 'low' allows more creative freedom. Requires input_images.",
+      description: "GPT Image only: controls how strictly the output image preserves the original input image details. 'high' preserves more details, 'low' allows more creative freedom. Requires input_images.",
       enum: VALID_INPUT_FIDELITIES,
       examples: ["high", "low"],
     },
@@ -504,11 +592,22 @@ function normalizeInputImages(value) {
 }
 
 /**
+ * Accept { openai, gemini } or a bare OpenAI-compatible client.
+ */
+function resolveClients(apiClient) {
+  if (!apiClient) return { openai: null, gemini: null };
+  if (apiClient.images) return { openai: apiClient, gemini: null };
+  return { openai: apiClient.openai ?? null, gemini: apiClient.gemini ?? null };
+}
+
+/**
  * Handle create_image tool calls.
  * Extracted as a named function so unit tests can call it directly with a mock API client.
  *
  * @param {object} args - Tool arguments (prompt, output_file, etc.)
- * @param {object} apiClient - OpenAI-compatible client with images.generate/edit
+ * @param {object} apiClient - { openai, gemini } clients, or a bare OpenAI-compatible
+ *   client (images.generate/edit). gemini is a createGeminiClient()-style object
+ *   with generateContent(request, { apiVersion, signal }).
  * @param {object} [options] - Optional configuration
  * @param {number} [options.maxRetries] - Max retry attempts
  * @param {number} [options.retryDelay] - Initial retry delay in ms
@@ -547,12 +646,18 @@ async function handleCreateImage(args, apiClient, options = {}) {
   // Apply style defaults (user-provided args take priority)
   const styleDefaults = style ? style.defaults || {} : {};
 
+  const clients = resolveClients(apiClient);
   const prompt = args.prompt;
   const inputImages = normalizeInputImages(args.input_images);
   const outputFile = args.output_file;
   // Defaults apply only to absent values, so an invalid value like false is rejected
   const model = args.model ?? styleDefaults.model ?? IMAGE_MODEL;
-  const size = args.size ?? styleDefaults.size ?? "1024x1024";
+  const isGemini = isGeminiModel(model);
+  const providerName = isGemini ? "Gemini" : "OpenAI";
+  // Nano Banana picks its own size when none is given, so the GPT default stays out of its way
+  // An explicit Nano Banana aspect_ratio outranks a style's exact pixel size
+  const styleSize = isGemini && args.aspect_ratio != null ? undefined : styleDefaults.size;
+  const size = args.size ?? styleSize ?? (isGemini ? undefined : "1024x1024");
   const quality = args.quality ?? styleDefaults.quality ?? "auto";
   const background = args.background ?? styleDefaults.background ?? "auto";
   const numberOfImages = coerceInteger(args.number_of_images ?? 1);
@@ -597,7 +702,7 @@ async function handleCreateImage(args, apiClient, options = {}) {
       return toolError("input_images cannot be empty");
     }
 
-    if (inputImages.length > MAX_INPUT_IMAGES) {
+    if (!isGemini && inputImages.length > MAX_INPUT_IMAGES) {
       return toolError(`input_images accepts at most ${MAX_INPUT_IMAGES} images. Got: ${inputImages.length}`);
     }
 
@@ -648,14 +753,41 @@ async function handleCreateImage(args, apiClient, options = {}) {
     return toolError(`output_file must be a file path, not a directory: ${outputFile}`);
   }
 
-  // Input validation for size
   if (!VALID_MODELS.includes(model)) {
     return toolError(`model must be one of: ${VALID_MODELS.join(", ")}. Got: ${model}`);
   }
 
-  const sizeError = validateSize(size);
-  if (sizeError) {
-    return toolError(sizeError);
+  // Options that only one provider understands are rejected when passed
+  // explicitly; style defaults for them are simply not applied
+  if (isGemini) {
+    const gptOnly = ["output_mime_type", "output_compression", "moderation", "input_fidelity"]
+      .filter((key) => args[key] !== undefined && args[key] !== null);
+    if (gptOnly.length > 0) {
+      return toolError(`${gptOnly.join(", ")} ${gptOnly.length > 1 ? "are GPT Image options" : "is a GPT Image option"} that ${model} doesn't support. Nano Banana saves JPEG, or PNG when background is 'transparent'; omit ${gptOnly.length > 1 ? "them" : "it"} or use a gpt-image model.`);
+    }
+  } else if (args.aspect_ratio !== undefined && args.aspect_ratio !== null) {
+    return toolError(`aspect_ratio applies to Nano Banana models only; for ${model} set size to WIDTHxHEIGHT (e.g. 2048x1152 for 16:9).`);
+  }
+
+  // Input validation for size
+  let geminiSize = null;
+  if (isGemini) {
+    geminiSize = resolveGeminiSize({ size, aspectRatio: args.aspect_ratio, hasInputImages: Boolean(inputImages) });
+    if (geminiSize.error) {
+      return toolError(geminiSize.error);
+    }
+  } else {
+    if (typeof size === "string" && /^[1248]k$/i.test(size)) {
+      return toolError(`size '${size}' is a Nano Banana size tier; ${model} takes WIDTHxHEIGHT (e.g. 2048x2048 or 3840x2160), or use model 'gemini-nano-banana-3'.`);
+    }
+    const sizeError = validateSize(size);
+    if (sizeError) {
+      return toolError(sizeError);
+    }
+  }
+
+  if (isGemini && inputImages && inputImages.length > GEMINI_MAX_INPUT_IMAGES) {
+    return toolError(`${model} accepts at most ${GEMINI_MAX_INPUT_IMAGES} input images. Got: ${inputImages.length}`);
   }
 
   // Input validation for quality
@@ -674,11 +806,11 @@ async function handleCreateImage(args, apiClient, options = {}) {
   }
 
   // Input validation for output_mime_type
-  if (!VALID_OUTPUT_MIME_TYPES.includes(outputMimeType)) {
+  if (!isGemini && !VALID_OUTPUT_MIME_TYPES.includes(outputMimeType)) {
     return toolError(`output_mime_type must be one of: ${VALID_OUTPUT_MIME_TYPES.join(", ")}. Got: ${outputMimeType}`);
   }
 
-  if (outputCompression !== undefined && outputCompression !== null) {
+  if (!isGemini && outputCompression !== undefined && outputCompression !== null) {
     if (!Number.isInteger(outputCompression) || outputCompression < 0 || outputCompression > 100) {
       return toolError(`output_compression must be an integer between 0 and 100. Got: ${outputCompression}`);
     }
@@ -687,12 +819,12 @@ async function handleCreateImage(args, apiClient, options = {}) {
     }
   }
 
-  if (moderation !== undefined && moderation !== null && !VALID_MODERATIONS.includes(moderation)) {
+  if (!isGemini && moderation !== undefined && moderation !== null && !VALID_MODERATIONS.includes(moderation)) {
     return toolError(`moderation must be one of: ${VALID_MODERATIONS.join(", ")}. Got: ${moderation}`);
   }
 
   // Cross-field validation: transparent background requires PNG or WebP
-  if (background === "transparent" && outputMimeType === "image/jpeg") {
+  if (!isGemini && background === "transparent" && outputMimeType === "image/jpeg") {
     return toolError("Transparent background requires PNG or WebP output format. JPEG does not support transparency.");
   }
 
@@ -719,6 +851,14 @@ async function handleCreateImage(args, apiClient, options = {}) {
     }
   }
 
+  // The provider's key must be configured; say which variable to set
+  if (isGemini && !clients.gemini) {
+    return toolError(`[AUTH_ERROR] No Gemini API key is configured, so ${model} is unavailable. Set ${GEMINI_API_KEY_VARS.join(" or ")} in the MCP server's environment, <cwd>/.env, or ~/.env (get a key at https://aistudio.google.com/apikey).`);
+  }
+  if (!isGemini && !clients.openai) {
+    return toolError(`[AUTH_ERROR] No OpenAI API key is configured, so ${model} is unavailable. Set OPENAI_API_KEY in the MCP server's environment, <cwd>/.env, or ~/.env${clients.gemini ? ", or use model 'gemini-nano-banana-3'" : ""}.`);
+  }
+
   try {
     // Map output_mime_type to OpenAI output_format
     const outputFormatMap = {
@@ -729,7 +869,7 @@ async function handleCreateImage(args, apiClient, options = {}) {
     const outputFormat = outputFormatMap[outputMimeType];
 
     // Build effective prompt: style system prompt → system_message_file → user prompt
-    // (OpenAI images API does not support a native system role, so we prepend)
+    // (prepended for every model so styles behave the same on both providers)
     const preambleParts = [];
     if (style && style.systemPrompt) {
       preambleParts.push(style.systemPrompt.trim());
@@ -745,6 +885,116 @@ async function handleCreateImage(args, apiClient, options = {}) {
     }
 
     const hasInputImages = inputImages && inputImages.length > 0;
+    const maxRetries = options.maxRetries !== undefined ? options.maxRetries : MAX_RETRIES;
+    const retryDelay = options.retryDelay !== undefined ? options.retryDelay : INITIAL_RETRY_DELAY;
+    const signal = options.signal;
+
+    let outputImages = [];
+    const notes = [];
+    let details;
+    if (isGemini) {
+      // Read inputs up front so a bad path fails before any request is sent
+      const images = hasInputImages ? inputImages.map((imgPath) => readImageFile(resolvePath(imgPath))) : [];
+      let maskData = null;
+      if (hasInputImages && mask) {
+        maskData = readImageFile(resolvePath(mask));
+        if (maskData.mimeType !== "image/png") {
+          return toolError(`mask must be a black-and-white PNG (white = area to edit). Got ${maskData.mimeType}: ${mask}`);
+        }
+        const maskSize = imageDimensions(maskData.data);
+        const baseSize = imageDimensions(images[0].data);
+        if (maskSize && baseSize && (maskSize.width !== baseSize.width || maskSize.height !== baseSize.height)) {
+          return toolError(`mask must be the same size as the first input image (${baseSize.width}x${baseSize.height}). Got ${maskSize.width}x${maskSize.height}: ${mask}`);
+        }
+      }
+      const { request, apiVersion } = buildGeminiRequest({
+        model,
+        prompt: effectivePrompt,
+        images,
+        mask: maskData,
+        imageSize: geminiSize.imageSize,
+        aspectRatio: geminiSize.aspectRatio,
+        quality,
+        background,
+      });
+
+      // One image per request, so variations are parallel requests
+      const settled = await Promise.allSettled(Array.from({ length: numberOfImages }, () => retryWithBackoff(
+        () => clients.gemini.generateContent(request, { apiVersion, signal }),
+        maxRetries,
+        retryDelay,
+        signal
+      )));
+      if (signal?.aborted) {
+        return toolError("[CANCELLED] The request was cancelled; no files were written.");
+      }
+
+      const failures = [];
+      const refusals = [];
+      let undecodable = 0;
+      let outputTokens = 0;
+      let modelVersion;
+      for (const outcome of settled) {
+        if (outcome.status === "rejected") {
+          failures.push(outcome.reason);
+          continue;
+        }
+        const response = outcome.value;
+        modelVersion ??= response?.modelVersion;
+        outputTokens += response?.usageMetadata?.candidatesTokenCount ?? 0;
+        let parsed;
+        try {
+          parsed = parseGeminiResponse(response);
+        } catch {
+          undecodable++;
+          continue;
+        }
+        // The last non-thought image is the final render
+        const image = parsed.images.at(-1);
+        if (!image) {
+          refusals.push(parsed);
+          continue;
+        }
+        const mimeType = detectImageType(image.buffer);
+        if (!mimeType || !MIME_TYPE_EXTENSIONS[mimeType]) {
+          undecodable++;
+          continue;
+        }
+        outputImages.push({ buffer: image.buffer, mimeType });
+      }
+
+      if (outputImages.length === 0) {
+        // A safety refusal explains the most, then an API error, then the rest
+        const safety = refusals.find((refusal) => refusal.safetyReason);
+        if (!safety && failures.length > 0) throw failures[0];
+        if (!safety && undecodable > 0) {
+          return toolError("[API_ERROR] The API returned image data that could not be decoded; no files were written.");
+        }
+        const refusal = safety ?? refusals[0] ?? {};
+        const said = refusal.text ? ` The model said: ${refusal.text}` : "";
+        if (refusal.safetyReason) {
+          return toolError(`[SAFETY_ERROR] Request blocked by safety filters: ${refusal.safetyReason}.${said}`);
+        }
+        return toolError(`[NO_IMAGE] No image was generated${refusal.reason ? ` (${refusal.reason})` : ""}. The model may have declined the request.${said}`);
+      }
+      if (failures.length > 0) {
+        notes.push(`Note: ${failures.length} of ${numberOfImages} requests failed: ${geminiErrorMessage(failures[0]?.message) || "unknown error"}`);
+      }
+      if (refusals.length > 0) {
+        const first = refusals.find((refusal) => refusal.safetyReason) ?? refusals[0];
+        const reason = first.safetyReason ?? first.reason ?? "no image returned";
+        notes.push(`Note: ${refusals.length} of ${numberOfImages} requests returned no image (${reason}).`);
+      }
+      if (undecodable > 0) {
+        notes.push(`Note: ${undecodable} of ${numberOfImages} requests returned image data that could not be decoded.`);
+      }
+
+      const dimensions = imageDimensions(outputImages[0].buffer);
+      details = [`model ${modelVersion || model}`];
+      if (dimensions) details.push(`size ${dimensions.width}x${dimensions.height}`);
+      details.push(quality === "auto" ? "default thinking" : `thinking ${GEMINI_THINKING_LEVELS[quality].toLowerCase()}`);
+      if (outputTokens) details.push(`${outputTokens} output tokens`);
+    } else {
 
     // Read and prepare input images and mask up front, so a bad path fails
     // immediately instead of being retried as if it were a transient API error
@@ -764,9 +1014,6 @@ async function handleCreateImage(args, apiClient, options = {}) {
         maskFile = await toFile(maskData.data, basename(mask), { type: maskData.mimeType });
       }
     }
-
-    const maxRetries = options.maxRetries !== undefined ? options.maxRetries : MAX_RETRIES;
-    const retryDelay = options.retryDelay !== undefined ? options.retryDelay : INITIAL_RETRY_DELAY;
 
     const params = {
       model,
@@ -794,10 +1041,10 @@ async function handleCreateImage(args, apiClient, options = {}) {
     }
 
     // Edit endpoint when input images are provided, otherwise text-to-image
-    const signal = options.signal;
     const requestOptions = signal ? { signal } : undefined;
+    const openaiClient = clients.openai;
     const result = await retryWithBackoff(
-      () => hasInputImages ? apiClient.images.edit(params, requestOptions) : apiClient.images.generate(params, requestOptions),
+      () => hasInputImages ? openaiClient.images.edit(params, requestOptions) : openaiClient.images.generate(params, requestOptions),
       maxRetries,
       retryDelay,
       signal
@@ -808,7 +1055,6 @@ async function handleCreateImage(args, apiClient, options = {}) {
     }
 
     // Decode and check each image before writing anything
-    const outputImages = [];
     for (const entry of result?.data ?? []) {
       if (!entry?.b64_json) continue;
       const buffer = Buffer.from(entry.b64_json, "base64");
@@ -822,6 +1068,16 @@ async function handleCreateImage(args, apiClient, options = {}) {
       return toolError("[NO_IMAGE] No image was generated. The model may have declined the request.");
     }
 
+    if (outputImages.length < numberOfImages) {
+      notes.push(`Note: requested ${numberOfImages} images but the API returned ${outputImages.length}.`);
+    }
+    // The API reports what it actually used, which matters when size or quality was "auto"
+    details = [`model ${result.model || model}`, `size ${result.size || size}`, `quality ${result.quality || quality}`];
+    if (result.usage?.output_tokens) {
+      details.push(`${result.usage.output_tokens} output tokens`);
+    }
+    }
+
     // Save images to disk
     // Make the extension match the bytes we actually write: swap a known image
     // extension that disagrees with the format, or append one if missing/unknown
@@ -832,20 +1088,49 @@ async function handleCreateImage(args, apiClient, options = {}) {
     const baseName = requestedMimeType
       ? resolvedOutput.slice(0, resolvedOutput.length - requestedExt.length)
       : resolvedOutput;
-    const finalExt = requestedMimeType === outputMimeType
-      ? requestedExt
-      : MIME_TYPE_EXTENSIONS[outputMimeType];
+    const extensionFor = (mimeType) => requestedMimeType === mimeType ? requestedExt : MIME_TYPE_EXTENSIONS[mimeType];
+    // Nano Banana picks its own format; say so when it differs from the requested extension
+    const correctedMimeTypes = [...new Set(outputImages.map((image) => image.mimeType))]
+      .filter((type) => type !== requestedMimeType);
+    if (isGemini && requestedMimeType && correctedMimeTypes.length > 0) {
+      notes.unshift(`Note: ${model} returns JPEG, or PNG with a transparent background, so ${correctedMimeTypes.map((type) => type.replace("image/", "").toUpperCase()).join("/")} output was saved with a ${correctedMimeTypes.map((type) => MIME_TYPE_EXTENSIONS[type]).join("/")} extension instead of ${requestedExt}.`);
+    }
+    // Only the exact output_file the caller named may replace an input image or
+    // mask; a corrected extension, numbering, or fallback name never does. Files
+    // are compared by device and inode, which also catches symlinks, hard links,
+    // and case-insensitive filesystems.
+    const fileId = (path) => {
+      try {
+        const stats = statSync(path);
+        return `${stats.dev}:${stats.ino}`;
+      } catch {
+        return null;
+      }
+    };
+    const protectedIds = new Set([...(inputImages ?? []), ...(mask ? [mask] : [])]
+      .map((inputPath) => fileId(resolvePath(inputPath)))
+      .filter(Boolean));
+    const isProtected = (path) => path !== resolvedOutput && protectedIds.has(fileId(path));
     const outputDir = dirname(resolvedOutput);
     if (!existsSync(outputDir)) {
       mkdirSync(outputDir, { recursive: true });
     }
 
-    // Number files whenever several were requested, so names stay predictable
-    // even if the API returns fewer images than asked for
+    // Number files whenever several were requested (or returned), so names stay
+    // predictable even if the API returns a different count than asked for
+    const numbered = numberOfImages > 1 || outputImages.length > 1;
     for (let i = 0; i < outputImages.length; i++) {
-      const fileName = numberOfImages === 1
-        ? `${baseName}${finalExt}`
-        : `${baseName}_${i + 1}${finalExt}`;
+      const finalExt = extensionFor(outputImages[i].mimeType);
+      const stem = numbered ? `${baseName}_${i + 1}` : baseName;
+      let fileName = `${stem}${finalExt}`;
+      if (isProtected(fileName)) {
+        let attempt = 1;
+        do {
+          fileName = `${stem}-generated${attempt > 1 ? `-${attempt}` : ""}${finalExt}`;
+          attempt++;
+        } while (isProtected(fileName) || savedFiles.some((file) => file.path === fileName));
+        notes.push(`Note: saved as ${fileName} so it doesn't overwrite an input image.`);
+      }
 
       try {
         writeFileSync(fileName, outputImages[i].buffer);
@@ -867,14 +1152,7 @@ async function handleCreateImage(args, apiClient, options = {}) {
       const sizeKB = (file.size / 1024).toFixed(1);
       lines.push(`Image saved to: ${file.path} (${sizeKB} KB, ${file.mimeType})`);
     }
-    if (savedFiles.length < numberOfImages) {
-      lines.push(`Note: requested ${numberOfImages} images but the API returned ${savedFiles.length}.`);
-    }
-    // The API reports what it actually used, which matters when size or quality was "auto"
-    const details = [`model ${result.model || model}`, `size ${result.size || size}`, `quality ${result.quality || quality}`];
-    if (result.usage?.output_tokens) {
-      details.push(`${result.usage.output_tokens} output tokens`);
-    }
+    lines.push(...notes);
     lines.push(`Generated with ${details.join(", ")}`);
 
     return {
@@ -886,18 +1164,28 @@ async function handleCreateImage(args, apiClient, options = {}) {
       ],
     };
   } catch (error) {
-    const errorMessage = error.message || "Image generation failed";
+    const errorMessage = (isGemini ? geminiErrorMessage(error.message) : error.message) || "Image generation failed";
 
     if (options.signal?.aborted || error instanceof APIUserAbortError || error.name === "AbortError") {
       return toolError("[CANCELLED] The request was cancelled; no files were written.");
     }
 
-    if (error instanceof APIConnectionTimeoutError || error.code === "ETIMEDOUT" || error.code === "ECONNABORTED") {
+    const timeoutCodes = ["ETIMEDOUT", "ECONNABORTED", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"];
+    if (error instanceof APIConnectionTimeoutError || timeoutCodes.includes(error.code) || timeoutCodes.includes(error.cause?.code)) {
       return toolError(`[TIMEOUT_ERROR] Request timed out: ${errorMessage}`);
     }
 
-    if (error instanceof APIConnectionError) {
-      return toolError(`[API_ERROR] Could not connect to OpenAI (check network access): ${errorMessage}`);
+    if (error instanceof APIConnectionError || (error instanceof TypeError && errorMessage === "fetch failed")) {
+      return toolError(`[API_ERROR] Could not connect to ${providerName} (check network access): ${errorMessage}`);
+    }
+
+    // Gemini reports a bad key as a 400 (API_KEY_INVALID) rather than a 401
+    if (isGemini && isGeminiInvalidKeyError(error)) {
+      return toolError(`[AUTH_ERROR] Invalid or missing API key: ${errorMessage}`);
+    }
+
+    if (error instanceof InputFileError) {
+      return toolError(`[FILE_ERROR] ${errorMessage}`);
     }
 
     if (FILE_ERROR_CODES.has(error.code)) {
@@ -933,7 +1221,7 @@ async function handleCreateImage(args, apiClient, options = {}) {
         }
         return toolError(`[API_ERROR] Invalid request: ${errorMessage}`);
       } else if (status >= 500) {
-        return toolError(`[API_ERROR] OpenAI server error: ${errorMessage}`);
+        return toolError(`[API_ERROR] ${providerName} server error: ${errorMessage}`);
       }
     }
 
@@ -951,7 +1239,7 @@ async function handleCreateImage(args, apiClient, options = {}) {
     } else if (lowerMessage.includes("input image") || lowerMessage.includes("unsupported image type")) {
       return toolError(`[FILE_ERROR] ${errorMessage}`);
     } else {
-      return toolError(`[API_ERROR] OpenAI API error: ${errorMessage}`);
+      return toolError(`[API_ERROR] ${providerName} API error: ${errorMessage}`);
     }
   }
 }
@@ -966,7 +1254,7 @@ if (server) {
         content: [{ type: "text", text: `Unknown tool: ${request.params.name}` }],
       };
     }
-    return handleCreateImage(request.params.arguments || {}, openai, { signal: extra?.signal });
+    return handleCreateImage(request.params.arguments || {}, { openai, gemini }, { signal: extra?.signal });
   });
 }
 
@@ -978,7 +1266,10 @@ export {
   readImageFile,
   detectImageType,
   isRetryableError,
+  imageDimensions,
   SIZE_PRESETS,
+  GEMINI_MODELS,
+  GEMINI_MAX_INPUT_IMAGES,
   VALID_MODELS,
   VALID_MODERATIONS,
   MAX_INPUT_IMAGES,

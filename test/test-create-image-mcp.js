@@ -9,16 +9,22 @@
  * 3. List tools
  * 4. Validate tool schema
  *
- * Live image generation costs money, so it only runs when CREATE_IMAGE_LIVE_TEST=1
- * and OPENAI_API_KEY are both set.
+ * Live image generation costs money, so it only runs when CREATE_IMAGE_LIVE_TEST=1.
+ * It then generates one small image with each provider that has a key
+ * (OPENAI_API_KEY for GPT Image; GEMINI_API_KEY, GOOGLE_API_KEY, or
+ * GOOGLE_GENERATIVE_AI_API_KEY for Nano Banana),
+ * found the same way the server finds them (environment, ./.env, ~/.env).
  * Run with: npm run test:integration (or CREATE_IMAGE_LIVE_TEST=1 npm run test:integration)
  */
 
 import { spawn } from "child_process";
-import { existsSync, statSync, unlinkSync } from "fs";
+import { existsSync, statSync, mkdtempSync, rmSync, readdirSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import { fileURLToPath } from "url";
 import { dirname } from "path";
+import { resolveEnv, usableKey } from "../src/env.js";
+import { findGeminiApiKey } from "../src/gemini.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -114,19 +120,23 @@ async function runTests() {
 
   // Live generation is opt-in because it bills the API key
   const runLive = process.env.CREATE_IMAGE_LIVE_TEST === "1";
-  if (runLive && !process.env.OPENAI_API_KEY) {
-    console.error("\n❌ CREATE_IMAGE_LIVE_TEST=1 requires OPENAI_API_KEY in the environment.");
+  const resolved = Object.fromEntries(Object.entries(resolveEnv()).map(([key, { value }]) => [key, value]));
+  const liveModels = [];
+  if (usableKey(resolved.OPENAI_API_KEY)) liveModels.push({ model: "gpt-image-2.6-flare", size: "1024x1024", ext: ".png" });
+  if (findGeminiApiKey(resolved)) liveModels.push({ model: "gemini-nano-banana-3", size: "1K", ext: ".jpg" });
+  if (runLive && liveModels.length === 0) {
+    console.error("\n❌ CREATE_IMAGE_LIVE_TEST=1 requires OPENAI_API_KEY and/or GEMINI_API_KEY (or GOOGLE_API_KEY).");
     process.exitCode = 1;
     return;
   }
   if (!runLive) {
-    console.log("\nℹ️  Skipping live generation. Set CREATE_IMAGE_LIVE_TEST=1 and OPENAI_API_KEY to run it (costs a few cents).\n");
+    console.log("\nℹ️  Skipping live generation. Set CREATE_IMAGE_LIVE_TEST=1 to run it with each configured provider (costs a few cents).\n");
   }
 
   // Start the server
   console.log("\n🚀 Starting MCP server...");
   const serverProcess = spawn("node", [join(projectRoot, "src", "index.js")], {
-    env: { ...process.env, OPENAI_API_KEY: runLive ? process.env.OPENAI_API_KEY : "test-key-for-startup" },
+    env: runLive ? process.env : { ...process.env, OPENAI_API_KEY: "test-key-for-startup" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   serverProcess.on("error", (error) => rejectAllPending(new Error(`Server failed to start: ${error.message}`)));
@@ -183,7 +193,7 @@ async function runTests() {
     // Validate schema
     const props = createImageTool.inputSchema.properties;
     const expectedProps = [
-      "prompt", "model", "style", "input_images", "output_file", "size",
+      "prompt", "model", "style", "input_images", "output_file", "size", "aspect_ratio",
       "quality", "background", "number_of_images", "output_mime_type", "output_compression",
       "moderation", "system_message_file", "mask", "input_fidelity",
     ];
@@ -203,17 +213,28 @@ async function runTests() {
     console.log(`   ✅ All ${expectedProps.length} properties present in schema`);
 
     // Validate model options
-    for (const model of ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"]) {
+    for (const model of ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare", "gemini-nano-banana-3"]) {
       if (!props.model.enum.includes(model)) {
         throw new Error(`Model enum missing ${model}`);
       }
     }
     console.log(`   ✅ Models: ${props.model.enum.join(", ")}`);
 
-    if (props.size.default !== "1024x1024") {
-      throw new Error(`Expected default size 1024x1024, got ${props.size.default}`);
+    // Provider-specific defaults stay out of the schema: clients that fill in
+    // schema defaults would otherwise send GPT values to Nano Banana
+    for (const name of ["size", "moderation", "aspect_ratio", "output_mime_type"]) {
+      if (props[name].default !== undefined) {
+        throw new Error(`${name} must not have a schema default, got ${props[name].default}`);
+      }
     }
-    console.log(`   ✅ Default size is 1024x1024`);
+    if (!props.aspect_ratio.enum.includes("16:9") || props.aspect_ratio.enum.length !== 14) {
+      throw new Error(`aspect_ratio enum is wrong: ${props.aspect_ratio.enum}`);
+    }
+    const sizePattern = new RegExp(props.size.pattern);
+    for (const size of ["auto", "1024x1024", "2K", "8k"]) {
+      if (!sizePattern.test(size)) throw new Error(`size pattern rejects ${size}`);
+    }
+    console.log(`   ✅ No provider-specific schema defaults; size accepts WxH and tiers`);
 
     if (props.quality.default !== "auto") {
       throw new Error(`Expected default quality auto, got ${props.quality.default}`);
@@ -263,42 +284,58 @@ async function runTests() {
 
     // ─── Test 4: Live API (optional) ───
     if (runLive) {
-      console.log("\n🎨 Test 4: Live image generation...");
-      console.log("   (This may take 10-30 seconds...)");
-
-      const outputPath = join(projectRoot, "test", "fixtures", "integration-test-output.png");
-      const generateResponse = await sendRequest(serverProcess, "tools/call", {
-        name: "create_image",
-        arguments: {
-          prompt: "A simple red circle on a white background",
-          output_file: outputPath,
-          size: "1024x1024",
-          quality: "low",
-          model: "gpt-image-2.6-flare",
-        },
-      }, 300000);
-
-      if (generateResponse.error) {
-        throw new Error(`Live generation returned a protocol error: ${generateResponse.error.message}`);
-      } else {
-        const result = generateResponse.result;
-        const textContent = result.content.find((c) => c.type === "text");
-        if (result.isError) {
-          throw new Error(`Live generation failed: ${textContent?.text}`);
-        }
-        if (textContent && textContent.text.includes("Image saved to:")) {
+      // Every provider runs even if an earlier one fails, so one bad key
+      // doesn't hide whether the other provider works
+      const liveDir = mkdtempSync(join(tmpdir(), "create-image-live-"));
+      const failures = [];
+      try {
+        for (const { model, size, ext } of liveModels) {
+          console.log(`\n🎨 Test 4: Live image generation with ${model}...`);
+          console.log("   (This may take 10-30 seconds...)");
           try {
+            const outputPath = join(liveDir, `${model}${ext}`);
+            const generateResponse = await sendRequest(serverProcess, "tools/call", {
+              name: "create_image",
+              arguments: {
+                prompt: "A simple red circle on a white background",
+                output_file: outputPath,
+                size,
+                quality: "low",
+                model,
+              },
+            }, 600000);
+
+            if (generateResponse.error) {
+              throw new Error(`protocol error: ${generateResponse.error.message}`);
+            }
+            const result = generateResponse.result;
+            const textContent = result.content.find((c) => c.type === "text");
+            if (result.isError) {
+              throw new Error(textContent?.text);
+            }
+            if (!textContent || !textContent.text.includes(`Image saved to: ${outputPath}`)) {
+              throw new Error(`unexpected response: ${textContent?.text?.substring(0, 200)}`);
+            }
+            if (!textContent.text.includes(`Generated with model ${model}`)) {
+              throw new Error(`response doesn't name ${model}: ${textContent.text.substring(0, 200)}`);
+            }
             if (!existsSync(outputPath) || statSync(outputPath).size === 0) {
-              throw new Error(`Response claimed success but ${outputPath} is missing or empty`);
+              throw new Error(`response claimed success but ${outputPath} is missing or empty`);
             }
             console.log(`   ✅ Image generated and saved (${statSync(outputPath).size} bytes)`);
-            console.log(`   ✅ Response: ${textContent.text.substring(0, 160)}`);
-          } finally {
-            if (existsSync(outputPath)) unlinkSync(outputPath);
+            console.log(`   ✅ Response: ${textContent.text.substring(0, 200)}`);
+          } catch (error) {
+            console.error(`   ❌ ${model}: ${error.message}`);
+            failures.push(`${model}: ${error.message}`);
           }
-        } else {
-          throw new Error(`Unexpected response: ${textContent?.text?.substring(0, 100)}`);
         }
+        const leftovers = readdirSync(liveDir).length;
+        console.log(`   ℹ️  ${leftovers} file(s) written; removing ${liveDir}`);
+      } finally {
+        rmSync(liveDir, { recursive: true, force: true });
+      }
+      if (failures.length > 0) {
+        throw new Error(`Live generation failed for ${failures.length} provider(s): ${failures.join(" | ")}`);
       }
     } else {
       console.log("\n⏭️  Test 4: Skipped (live generation not enabled)");
